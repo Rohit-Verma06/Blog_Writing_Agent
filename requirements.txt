@@ -1,0 +1,18 @@
+# --- Web Framework & UI ---
+streamlit
+
+# --- AI & Agent Orchestration ---
+langgraph
+langchain-core
+langchain-community
+
+# --- Model Providers & Clients ---
+langchain-openai
+langchain-google-genai
+openai
+
+# --- Tools & Utilities ---
+tavily-python
+python-dotenv
+pydantic
+requests
