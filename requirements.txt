@@ -10,9 +10,13 @@ langchain-community
 langchain-openai
 langchain-google-genai
 openai
+langchain-huggingface
 
 # --- Tools & Utilities ---
 tavily-python
 python-dotenv
 pydantic
 requests
+
+fastapi
+httpx

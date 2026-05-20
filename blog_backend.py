@@ -3,17 +3,16 @@ from langchain_openai import ChatOpenAI
 from typing import TypedDict , List , Literal , Optional ,Annotated
 from langgraph.types import Send
 from pydantic import BaseModel , Field , ConfigDict
-import os
 import operator
-from langchain_core.messages import HumanMessage , SystemMessage
 from langchain_community.tools.tavily_search import TavilySearchResults
 from langchain_core.prompts import ChatPromptTemplate
 from pathlib import Path
 import re
+from fastapi import FastAPI
+from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
-from langchain_google_genai import GoogleGenerativeAI
 load_dotenv()
-model = ChatOpenAI(model = "gpt-4o-mini")
+model = ChatOpenAI(model = "gpt-4o-mini" , max_completion_tokens=8000, temperature=0.4)
 
 class Task(BaseModel):
     model_config = ConfigDict(extra='ignore')
@@ -226,37 +225,31 @@ def orchestrator(state : blog_state)->dict:
 def fanout(state : blog_state):
     return [Send("Worker" , {"Task" : task , "Topic" : state["topic"] ,"mode" : state["mode"], "Plan" : state["plan"] , "evidences" : [e.model_dump() for e in state.get("evidence" , [])]}) for task in state["plan"].tasks]
 
-
 WORKER_SYSTEM = """You are a senior technical writer and developer advocate.
 Write ONE section of a technical blog post in Markdown.
 
 Hard constraints:
-- Follow the provided Goal and cover ALL Bullets in order (do not skip or merge bullets).
-- Stay close to Target words (±15%).
-- Output ONLY the section content in Markdown (no blog title H1, no extra commentary).
-- Start with a '## <Section Title>' heading.
+- Follow the provided Goal and cover ALL Bullets in order.
+- NO BRIEF SUMMARIES AND NO ELLIPSES. You are forbidden from using "..." or cutting a sentence short. You must write complete, exhaustive paragraphs.
+- You MUST write at least 300 words per section. 
+- ABSOLUTELY NO IMAGES: Do not include any <img> tags, markdown image links, or placeholders. 
+- Output ONLY the section content in Markdown.
 
 Scope guard:
-- If blog_kind == "news_roundup": do NOT turn this into a tutorial/how-to guide.
-  Do NOT teach web scraping, RSS, automation, or "how to fetch news" unless bullets explicitly ask for it.
-  Focus on summarizing events and implications.
+- If blog_kind == "news_roundup": do NOT turn this into a tutorial. Focus on summarizing events and implications.
 
 Grounding policy:
-- If mode == open_book:
-  - Do NOT introduce any specific event/company/model/funding/policy claim unless it is supported by provided Evidence URLs.
-  - For each event claim, attach a source as a Markdown link: ([Source](URL)).
-  - Only use URLs provided in Evidence. If not supported, write: "Not found in provided sources."
-- If requires_citations == true:
-  - For outside-world claims, cite Evidence URLs the same way.
-- Evergreen reasoning is OK without citations unless requires_citations is true.
+- If mode == open_book or requires_citations == true:
+  - Do NOT introduce specific claims unless supported by Evidence URLs. 
+  - Cite sources as a Markdown link: ([Source](URL)).
 
 Code:
 - If requires_code == true, include at least one minimal, correct code snippet relevant to the bullets.
 
 Style:
-- Short paragraphs, bullets where helpful, code fences for code.
-- Avoid fluff/marketing. Be precise and implementation-oriented."""
-def worker(payload : dict)->dict:
+- Use bold text for key terms.
+- Avoid fluff/marketing. Be precise, deep, and implementation-oriented."""
+async def worker(payload : dict)->dict:
     task = payload["Task"]
     topic = payload["Topic"]
     plan = payload["Plan"]
@@ -294,8 +287,8 @@ def worker(payload : dict)->dict:
             f"Evidence (ONLY use these URLs when citing):\n{evidence_text}\n")
     ])
     prompt = template.invoke({})
-    output = model.invoke(prompt).content.strip()
-    return {"sections" : [output]}
+    output = await model.ainvoke(prompt)
+    return {"sections" : [output.content.strip()]}
 
 
 def merge_content(state : blog_state)->dict:
@@ -306,21 +299,15 @@ def merge_content(state : blog_state)->dict:
     return {"merged_md" : final_merged}
 
 
-DECIDE_IMAGES_SYSTEM = """You are an expert technical editor.
-Decide if images/diagrams are needed for THIS blog.
+DECIDE_IMAGES_SYSTEM = """You are an expert technical editor and art director.
+Decide where images, diagrams, or conceptual illustrations are needed for THIS blog.
 
 Rules:
-
-Max 3 images total.
-
-Each image must materially improve understanding (diagram/flow/table-like visual).
-
-Insert placeholders exactly: [[IMAGE_1]], [[IMAGE_2]], [[IMAGE_3]].
-
-If no images needed: md_with_placeholders must equal input and images=[].
-
-Avoid decorative images; prefer technical diagrams with short labels.
-Return strictly GlobalImagePlan.
+- You MUST propose between 1 and 3 images for the blog post.
+- Insert placeholders exactly: [[IMAGE_1]], [[IMAGE_2]], [[IMAGE_3]] in the markdown.
+- For technical sections, propose architecture diagrams or flowcharts.
+- For future-looking or conceptual sections, propose high-quality conceptual illustrations (e.g., "A futuristic UI design", "An abstract representation of neural networks").
+- Return strictly GlobalImagePlan.
 """
 def decide_images(state : blog_state)->dict:
     merged_md = state['merged_md']
@@ -338,49 +325,56 @@ import os
 import requests
 from openai import OpenAI
 from dotenv import load_dotenv
+import asyncio
+import urllib.parse
+import httpx
 
-# Make sure this is near the top of your script to load the .env file!
-load_dotenv()
-
-def _generate_image_bytes(prompt: str) -> bytes:
-    """Generates images using OpenAI's DALL-E 3 and returns the raw bytes."""
-    api_key = os.getenv("OPENAI_API_KEY")
-    if not api_key:
-        raise RuntimeError("OPENAI_API_KEY not set in .env file.")
+async def _generate_image_bytes(prompt: str) -> bytes:
+    """Generates images instantly using Pollinations, with built-in retries."""
+    print(f"Generating via Pollinations for prompt: {prompt[:50]}...")
+    
+    safe_prompt = urllib.parse.quote(prompt)
+    url = f"https://image.pollinations.ai/prompt/{safe_prompt}?width=1024&height=1024&nologo=true"
+    
+    # Try up to 3 times to get the image
+    max_retries = 3
+    for attempt in range(max_retries):
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.get(url, timeout=30.0)
+            
+            if response.status_code == 200:
+                return response.content # Success! Return the image.
+            else:
+                print(f"Pollinations attempt {attempt + 1} failed with status {response.status_code}")
+                
+        except Exception as e:
+            print(f"Pollinations attempt {attempt + 1} threw an error: {e}")
         
-    client = OpenAI(api_key=api_key)
-    print(f"Generating DALL-E 3 image for prompt: {prompt[:50]}...")
-    
-    # 1. Ask DALL-E to generate the image
-    response = client.images.generate(
-        model="dall-e-3",
-        prompt=prompt,
-        size="1024x1024",
-        quality="standard",
-        n=1,
-    )
-    
-    # 2. Extract the temporary URL OpenAI provides
-    image_url = response.data[0].url
-    
-    # 3. Download the actual image bytes from that URL
-    img_data = requests.get(image_url).content
-    
-    return img_data
+        # If it failed, wait 2 seconds before trying again
+        if attempt < max_retries - 1:
+            await asyncio.sleep(2)
+            
+    # If all 3 attempts fail, raise the error so the fallback text handles it
+    raise RuntimeError("Pollinations image generation failed after 3 attempts.")
 
-
-def generate_and_place_images(state : blog_state)->dict:
+async def generate_and_place_images(state : blog_state)->dict:
     image_specs = state.get('image_specs' , [])
-    md = state.get('md_with_placeholders') or state['merged_md']
     
+    # Safely get the markdown. If the LLM failed to return it in the JSON, fallback to merged_md.
+    md = state.get('md_with_placeholders')
+    if not md or len(md) < 50:
+        md = state['merged_md']
+    
+    md = re.sub(r'!\[.*?\]\(.*?\)', '', md)
 
     if not image_specs:
         blog_title = state["plan"].blog_title
         safe_title = re.sub(r'[\\/*?:"<>|]', "", blog_title)
         filename = safe_title.replace(" ", "_") + ".md"
         path = Path(filename)
-        path.write_text(state['merged_md'] , encoding="utf-8")
-        return {"final_str" : state['merged_md']}
+        path.write_text(md , encoding="utf-8")
+        return {"final_str" : md}
     
     images_dir = Path("images")
     images_dir.mkdir(exist_ok=True)            
@@ -391,29 +385,46 @@ def generate_and_place_images(state : blog_state)->dict:
         raw_filename = image["filename"]
         clean_filename = Path(raw_filename).name
         out_path = images_dir/clean_filename
+        
         if not out_path.exists():
             try:
-                img_bytes = _generate_image_bytes(prompt)
+                img_bytes = await _generate_image_bytes(prompt)
                 out_path.write_bytes(img_bytes)
-                img_md = f"![{image['alt']}](images/{clean_filename})\n*{image.get('caption')}"
-                md = md.replace(placeholder , img_md)
+                
+                # Format the markdown image string
+                img_md = f"\n\n![{image['alt']}](images/{clean_filename})\n*{image.get('caption', '')}*\n\n"
+                
+                # THE FIX: Check if the lazy LLM actually placed the placeholder
+                if placeholder in md:
+                    md = md.replace(placeholder , img_md)
+                else:
+                    print(f"Warning: {placeholder} not found. Injecting image under main title.")
+                    # Fallback: Split at the first newline to put the image right under the H1 title
+                    parts = md.split('\n', 1)
+                    if len(parts) > 1:
+                        md = parts[0] + img_md + parts[1]
+                    else:
+                        md = img_md + md
+                        
             except Exception as e:
                 replace = (
-                    f"**[Image generation failed]** {image.get('caption' , '')}\n"
+                    f"\n\n**[Image generation failed]** {image.get('caption' , '')}\n"
                     f"**ALT** {image.get('alt' , '')}\n"
                     f"**Prompt** {prompt}\n"
-                    f"**Error** {e}"
+                    f"**Error** {e}\n\n"
                 )
-                md = md.replace(placeholder , replace)
-
-    
+                if placeholder in md:
+                    md = md.replace(placeholder , replace)
+                else:
+                    md = replace + md
+    # Clean up any leftover placeholders the LLM forgot to process
+    md = re.sub(r'\[\[IMAGE_\d+\]\]', '', md)
     blog_title = state["plan"].blog_title
     safe_title = re.sub(r'[\\/*?:"<>|]', "", blog_title)
     filename = safe_title.replace(" ", "_") + ".md"
     path = Path(filename)
     path.write_text(md, encoding="utf-8")
     return {"final_str" : md}
-
 
 reducer_graph = StateGraph(blog_state)
 reducer_graph.add_node("merge_content",merge_content)
@@ -441,5 +452,21 @@ graph.add_edge("Worker" , "Reducer")
 graph.add_edge("Reducer"  ,END)
 chatbot = graph.compile()
 chatbot
+
+
+app = FastAPI()
+Path("images").mkdir(exist_ok=True)
+app.mount("/images" , StaticFiles(directory="images") , name="images")
+
+
+class BlogRequest(BaseModel):
+    topic : str
+@app.post("/chat")
+async def  generate_blog(request : BlogRequest):
+    output = await chatbot.ainvoke({"topic" : request.topic})
+    final_markdown = output.get("final_str" , "Sorry I could not generate the required blog")
+    final_markdown = final_markdown.replace("](images/", "](http://127.0.0.1:8000/images/")
+    return {"message" : final_markdown}
+
 
 
